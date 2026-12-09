@@ -90,7 +90,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # AD CS Name and Enrollment Flags
-$CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT = 0x00010000 # 65536
+$CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT = 0x00000001 # [MS-CRTD] 2.28 (0x00010000 CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT_ALT_NAME is ignored by the CA per [MS-WCCE] 3.2.2.6.2.1.4.5.9)
 $CT_FLAG_PEND_ALL_REQUESTS         = 0x00000002 # Manager approval required
 $CT_FLAG_NO_SECURITY_EXTENSION     = 0x00080000 # 524288 (Omits szOID_NTDS_CA_SECURITY_EXT SID extension; ESC9)
 
@@ -101,9 +101,9 @@ $EKU_PKINIT_CLIENT_AUTH            = '1.3.6.1.5.2.3.4'
 $EKU_ANY_PURPOSE                   = '2.5.29.37.0'
 $EKU_CERT_REQUEST_AGENT            = '1.3.6.1.4.1.311.20.2.1'
 
-# AD CS Extended Rights
-$EXTENDED_RIGHT_ENROLL             = '0e10c968-78fb-11d2-90d4-00c04f79befb'
-$EXTENDED_RIGHT_AUTOENROLL         = 'a05b8cc2-17bc-402b-a706-e1904e5230f7'
+# AD CS Extended Rights (AD Schema rightsGuid)
+$EXTENDED_RIGHT_ENROLL             = '0e10c968-78fb-11d2-90d4-00c04f79dc55' # Certificate-Enrollment
+$EXTENDED_RIGHT_AUTOENROLL         = 'a05b8cc2-17bc-4802-a710-e7c15ab866a2' # Certificate-AutoEnrollment
 
 # Low-Privileged Trustee SIDs
 $LOW_PRIV_SIDS = @(
@@ -400,7 +400,7 @@ foreach ($tmpl in $templates) {
             -TargetObject $tmplDn `
             -Status 'NonCompliant' `
             -Severity 'Critical' `
-            -ObservedValue "ESC1 Vulnerable: Enrollee supplies SAN (0x10000), ClientAuth/AnyPurpose EKU present, no manager approval, low-priv enrollees: $enrolleeStr" `
+            -ObservedValue "ESC1 Vulnerable: Enrollee supplies subject (0x00000001), ClientAuth/AnyPurpose EKU present, no manager approval, low-priv enrollees: $enrolleeStr" `
             -ExpectedValue 'Templates with client authentication must build subject from Active Directory and require manager approval' `
             -MitreAttackId 'T1649' `
             -RemediationGuidance 'Change Subject Name setting to "Build from this Active Directory information" or enforce CA Certificate Manager approval.' `

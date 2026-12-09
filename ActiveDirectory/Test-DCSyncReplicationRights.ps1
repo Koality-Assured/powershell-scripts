@@ -7,8 +7,8 @@
     (Domain, Configuration, Schema) to detect principals granted directory replication rights.
     Specifically checks for:
     - DS-Replication-Get-Changes-All (1131f6ad-9c07-11d1-f79f-00c04fc2dcd2)
-    - DS-Replication-Get-Changes (89e95b76-444d-4c62-991a-0facbeda640c)
-    - DS-Replication-Get-Changes-In-Filtered-Set (1131f6aa-9c07-11d1-f79f-00c04fc2dcd2)
+    - DS-Replication-Get-Changes (1131f6aa-9c07-11d1-f79f-00c04fc2dcd2)
+    - DS-Replication-Get-Changes-In-Filtered-Set (89e95b76-444d-4c62-991a-0facbeda640c)
     - GenericAll / WriteDacl on partition root objects
 
     Any non-Domain-Controller principal possessing these rights can leverage directory replication protocols
@@ -94,8 +94,8 @@ $ErrorActionPreference = 'Stop'
 # Extended Replication Rights Schema GUIDs
 $REPLICATION_RIGHTS = @{
     '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' = 'DS-Replication-Get-Changes-All'
-    '89e95b76-444d-4c62-991a-0facbeda640c' = 'DS-Replication-Get-Changes'
-    '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2' = 'DS-Replication-Get-Changes-In-Filtered-Set'
+    '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2' = 'DS-Replication-Get-Changes'
+    '89e95b76-444d-4c62-991a-0facbeda640c' = 'DS-Replication-Get-Changes-In-Filtered-Set'
     '1131f6ac-9c07-11d1-f79f-00c04fc2dcd2' = 'DS-Replication-Synchronize'
 }
 

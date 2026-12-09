@@ -73,7 +73,7 @@ Threat hunting and defensive assessment utility checking Active Directory partit
 
 - **Evaluated Extended Rights**:
   - `DS-Replication-Get-Changes-All` (`1131f6ad-9c07-11d1-f79f-00c04fc2dcd2`)
-  - `DS-Replication-Get-Changes` (`89e95b76-444d-4c62-991a-0facbeda640c`)
+  - `DS-Replication-Get-Changes` (`1131f6aa-9c07-11d1-f79f-00c04fc2dcd2`)
   - `GenericAll` / `WriteDacl` on partition root objects
 - **Filtering**: Filters legitimate domain controllers and administrative groups to highlight non-default accounts capable of dumping password hashes via Mimikatz / DCSync.
 

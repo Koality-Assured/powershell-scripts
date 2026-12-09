@@ -126,7 +126,7 @@ service:
                     name                          = 'VulnTemplate1'
                     displayName                   = 'Vuln Template 1'
                     distinguishedName             = $tmplDn
-                    'msPKI-Certificate-Name-Flag' = 0x00010000
+                    'msPKI-Certificate-Name-Flag' = 0x00000001
                     'msPKI-Enrollment-Flag'       = 0
                     'msPKI-RA-Signature'          = 0
                     pKIExtendedKeyUsage           = @('1.3.6.1.5.5.7.3.2')
@@ -139,7 +139,7 @@ service:
                 $acctOpsSid,
                 [System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight,
                 [System.Security.AccessControl.AccessControlType]::Allow,
-                [Guid]'0e10c968-78fb-11d2-90d4-00c04f79befb'
+                [Guid]'0e10c968-78fb-11d2-90d4-00c04f79dc55'
             )
             $secDesc.AddAccessRule($enrollRule)
 
@@ -196,7 +196,7 @@ service:
                 $authUsersSid,
                 [System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight,
                 [System.Security.AccessControl.AccessControlType]::Allow,
-                [Guid]'0e10c968-78fb-11d2-90d4-00c04f79befb'
+                [Guid]'0e10c968-78fb-11d2-90d4-00c04f79dc55'
             )
             $secDesc.AddAccessRule($enrollRule)
             Mock Get-Acl -ParameterFilter { $Path -like 'AD:\*' } { $secDesc }
@@ -265,7 +265,7 @@ service:
                 $authUsersSid,
                 [System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight,
                 [System.Security.AccessControl.AccessControlType]::Allow,
-                [Guid]'0e10c968-78fb-11d2-90d4-00c04f79befb'
+                [Guid]'0e10c968-78fb-11d2-90d4-00c04f79dc55'
             )
             $secDesc.AddAccessRule($enrollRule)
             Mock Get-Acl -ParameterFilter { $Path -like 'AD:\*' } { $secDesc }
@@ -299,7 +299,7 @@ service:
                     name                          = 'MockAceTemplate'
                     displayName                   = 'Mock ACE Template'
                     distinguishedName             = $tmplDn
-                    'msPKI-Certificate-Name-Flag' = 0x00010000
+                    'msPKI-Certificate-Name-Flag' = 0x00000001
                     'msPKI-Enrollment-Flag'       = 0
                     'msPKI-RA-Signature'          = 0
                     pKIExtendedKeyUsage           = @('1.3.6.1.5.5.7.3.2')
@@ -319,7 +319,7 @@ service:
                         SecurityIdentifier    = [PSCustomObject]@{ Value = 'S-1-5-21-1111111111-2222222222-3333333333-513' }
                         IdentityReference     = [PSCustomObject]@{ Value = 'EXAMPLE\Domain Users' }
                         ActiveDirectoryRights = [System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight
-                        ObjectType            = [Guid]'0e10c968-78fb-11d2-90d4-00c04f79befb'
+                        ObjectType            = [Guid]'0e10c968-78fb-11d2-90d4-00c04f79dc55'
                     }
                 )
             }
@@ -435,6 +435,102 @@ service:
             $findings[0].SID | Should Be 'S-1-5-21-1111111111-2222222222-3333333333-2003'
             $findings[0].AccessControlType | Should Be 'Allow'
             $findings[0].RiskLevel | Should Be 'Critical'
+        }
+
+        It "Does not falsely flag ESC1 on CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT_ALT_NAME (0x00010000) alone while flagging 0x00000001" {
+            $scriptPath = Join-Path "$PSScriptRoot\.." "PKI\Test-ADCSCertificateTemplates.ps1"
+            $configDn = 'CN=Configuration,DC=example,DC=com'
+
+            Mock Import-Module -ParameterFilter { $Name -eq 'ActiveDirectory' } {}
+            Mock Get-ADRootDSE {
+                [PSCustomObject]@{
+                    configurationNamingContext = $configDn
+                    dnsHostName                = 'dc01.example.com'
+                }
+            }
+            Mock Get-ADObject -ParameterFilter { $LDAPFilter -eq '(objectClass=pKIEnrollmentService)' } {
+                [PSCustomObject]@{
+                    dNSHostName          = 'ca01.example.com'
+                    certificateTemplates = @('SanIgnoredFlagTemplate', 'SubjectFlagTemplate')
+                }
+            }
+            Mock Get-ADObject -ParameterFilter { $LDAPFilter -eq '(objectClass=pKICertificateTemplate)' } {
+                @(
+                    [PSCustomObject]@{
+                        name                          = 'SanIgnoredFlagTemplate'
+                        displayName                   = 'SAN Ignored Flag Template'
+                        distinguishedName             = "CN=SanIgnoredFlagTemplate,CN=Certificate Templates,CN=Public Key Services,CN=Services,$configDn"
+                        'msPKI-Certificate-Name-Flag' = 0x00010000
+                        'msPKI-Enrollment-Flag'       = 0
+                        'msPKI-RA-Signature'          = 0
+                        pKIExtendedKeyUsage           = @('1.3.6.1.5.5.7.3.2')
+                    },
+                    [PSCustomObject]@{
+                        name                          = 'SubjectFlagTemplate'
+                        displayName                   = 'Subject Flag Template'
+                        distinguishedName             = "CN=SubjectFlagTemplate,CN=Certificate Templates,CN=Public Key Services,CN=Services,$configDn"
+                        'msPKI-Certificate-Name-Flag' = 0x00000001
+                        'msPKI-Enrollment-Flag'       = 0
+                        'msPKI-RA-Signature'          = 0
+                        pKIExtendedKeyUsage           = @('1.3.6.1.5.5.7.3.2')
+                    }
+                )
+            }
+
+            $secDesc = New-Object System.DirectoryServices.ActiveDirectorySecurity
+            $authUsersSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-11')
+            $autoEnrollRule = New-Object System.DirectoryServices.ActiveDirectoryAccessRule(
+                $authUsersSid,
+                [System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight,
+                [System.Security.AccessControl.AccessControlType]::Allow,
+                [Guid]'a05b8cc2-17bc-4802-a710-e7c15ab866a2'
+            )
+            $secDesc.AddAccessRule($autoEnrollRule)
+            Mock Get-Acl -ParameterFilter { $Path -like 'AD:\*' } { $secDesc }
+
+            $findings = @(& $scriptPath -Domain 'example.com')
+            @($findings | Where-Object { $_.TemplateName -eq 'SanIgnoredFlagTemplate' -and $_.ControlId -eq 'PKI-ESC-001' }).Count | Should Be 0
+            @($findings | Where-Object { $_.TemplateName -eq 'SubjectFlagTemplate' -and $_.ControlId -eq 'PKI-ESC-001' }).Count | Should Be 1
+        }
+
+        It "Classifies DCSync replication GUIDs 1131f6aa (Get-Changes -> High) and 89e95b76 (Filtered-Set -> Medium) accurately" {
+            $scriptPath = Join-Path "$PSScriptRoot\.." "ActiveDirectory\Test-DCSyncReplicationRights.ps1"
+            $domainDn = 'DC=example,DC=com'
+
+            Mock Import-Module -ParameterFilter { $Name -eq 'ActiveDirectory' } {}
+            Mock Get-ADRootDSE {
+                [PSCustomObject]@{
+                    defaultNamingContext = $domainDn
+                    dnsHostName          = 'dc01.example.com'
+                }
+            }
+            Mock Get-ADObject { [PSCustomObject]@{ DistinguishedName = $domainDn } }
+
+            $secDesc = New-Object System.DirectoryServices.ActiveDirectorySecurity
+            $getChangesGuid = [Guid]'1131f6aa-9c07-11d1-f79f-00c04fc2dcd2'
+            $filteredSetGuid = [Guid]'89e95b76-444d-4c62-991a-0facbeda640c'
+
+            $getChangesSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-21-1111111111-2222222222-3333333333-2010')
+            $filteredSetSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-21-1111111111-2222222222-3333333333-2011')
+
+            $secDesc.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule($getChangesSid, [System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight, [System.Security.AccessControl.AccessControlType]::Allow, $getChangesGuid)))
+            $secDesc.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule($filteredSetSid, [System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight, [System.Security.AccessControl.AccessControlType]::Allow, $filteredSetGuid)))
+
+            Mock Get-Acl -ParameterFilter { $Path -eq "AD:\$domainDn" } { $secDesc }
+
+            $findings = @(& $scriptPath -Domain 'example.com' -Partition 'Domain')
+            $findings.Count | Should Be 2
+
+            $getChangesFinding = $findings | Where-Object { $_.ObjectTypeGUID -eq '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2' }
+            $filteredSetFinding = $findings | Where-Object { $_.ObjectTypeGUID -eq '89e95b76-444d-4c62-991a-0facbeda640c' }
+
+            $null -ne $getChangesFinding | Should Be $true
+            $getChangesFinding.RightName | Should Be 'DS-Replication-Get-Changes'
+            $getChangesFinding.RiskLevel | Should Be 'High'
+
+            $null -ne $filteredSetFinding | Should Be $true
+            $filteredSetFinding.RightName | Should Be 'DS-Replication-Get-Changes-In-Filtered-Set'
+            $filteredSetFinding.RiskLevel | Should Be 'Medium'
         }
 
         foreach ($stub in $createdStubs) {
