@@ -97,9 +97,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # UserAccountControl Bitwise Constants
-$UAC_ACCOUNTDISABLE                = 0x00000002
-$UAC_TRUSTED_FOR_DELEGATION        = 0x00080000 # 524288
-$UAC_NOT_DELEGATED                 = 0x00100000 # 1048576
+$UAC_ACCOUNTDISABLE                 = 0x00000002
+$UAC_TRUSTED_FOR_DELEGATION         = 0x00080000 # 524288
+$UAC_NOT_DELEGATED                  = 0x00100000 # 1048576
 $UAC_TRUSTED_TO_AUTH_FOR_DELEGATION = 0x01000000 # 16777216
 
 $DOMAIN_CONTROLLER_PRIMARY_GROUP_ID = 516
@@ -138,6 +138,27 @@ catch {
 }
 
 $findings = [System.Collections.Generic.List[PSCustomObject]]::new()
+
+function Get-SafePropertyValue {
+    param(
+        [Parameter()]
+        $InputObject,
+
+        [Parameter(Mandatory = $true)]
+        [string]$PropertyName
+    )
+
+    if ($null -eq $InputObject) {
+        return $null
+    }
+
+    $prop = $InputObject.PSObject.Properties[$PropertyName]
+    if ($null -ne $prop) {
+        return $prop.Value
+    }
+
+    return $null
+}
 
 function New-DelegationFinding {
     param(
@@ -189,20 +210,18 @@ $queryFilters = if (-not [string]::IsNullOrWhiteSpace($Identity)) {
     @("(&(sAMAccountName={0})(!(userAccountControl:1.2.840.113556.1.4.803:={1})))" -f $Identity, $UAC_ACCOUNTDISABLE)
 } else {
     @(
-        "(&(objectClass=user)(objectCategory=person)(!(userAccountControl:1.2.840.113556.1.4.803:={0})))" -f $UAC_ACCOUNTDISABLE,
-        "(&(objectClass=computer)(!(userAccountControl:1.2.840.113556.1.4.803:={0})))" -f $UAC_ACCOUNTDISABLE
+        ("(&(objectClass=user)(objectCategory=person)(!(userAccountControl:1.2.840.113556.1.4.803:={0})))" -f $UAC_ACCOUNTDISABLE),
+        ("(&(objectClass=computer)(!(userAccountControl:1.2.840.113556.1.4.803:={0})))" -f $UAC_ACCOUNTDISABLE)
     )
 }
 
-$accounts = [System.Collections.Generic.List[Microsoft.ActiveDirectory.Management.ADAccount]]::new()
+$accounts = [System.Collections.Generic.List[PSObject]]::new()
 
 foreach ($qf in $queryFilters) {
     try {
-        $results = Get-ADObject -LDAPFilter $qf -Properties $accountProperties @adSessionParams
-        if ($null -ne $results) {
-            foreach ($acc in $results) {
-                $accounts.Add($acc)
-            }
+        $results = @(Get-ADObject -LDAPFilter $qf -Properties $accountProperties @adSessionParams | Where-Object { $null -ne $_ })
+        foreach ($acc in $results) {
+            $accounts.Add($acc)
         }
     }
     catch {
@@ -213,11 +232,14 @@ foreach ($qf in $queryFilters) {
 Write-Verbose "Auditing $($accounts.Count) active accounts..."
 
 foreach ($acc in $accounts) {
-    $uac = [int]$acc.userAccountControl
-    $dn = [string]$acc.distinguishedName
-    $sam = [string]$acc.sAMAccountName
-    $isDC = ($acc.primaryGroupID -eq $DOMAIN_CONTROLLER_PRIMARY_GROUP_ID)
-    $isAdmin = ($acc.adminCount -eq 1)
+    $rawUac = Get-SafePropertyValue -InputObject $acc -PropertyName 'userAccountControl'
+    $uac = if ($null -ne $rawUac) { [int]$rawUac } else { 0 }
+    $dn = [string](Get-SafePropertyValue -InputObject $acc -PropertyName 'distinguishedName')
+    $sam = [string](Get-SafePropertyValue -InputObject $acc -PropertyName 'sAMAccountName')
+    $rawPrimaryGroupId = Get-SafePropertyValue -InputObject $acc -PropertyName 'primaryGroupID'
+    $rawAdminCount = Get-SafePropertyValue -InputObject $acc -PropertyName 'adminCount'
+    $isDC = ($null -ne $rawPrimaryGroupId -and [int]$rawPrimaryGroupId -eq $DOMAIN_CONTROLLER_PRIMARY_GROUP_ID)
+    $isAdmin = ($null -ne $rawAdminCount -and [int]$rawAdminCount -eq 1)
 
     # 1. Unconstrained Delegation Audit
     $isUnconstrained = (($uac -band $UAC_TRUSTED_FOR_DELEGATION) -ne 0)
@@ -251,10 +273,10 @@ foreach ($acc in $accounts) {
     }
 
     # 2. Constrained Delegation with Protocol Transition (S4U2Self)
-    $allowedToDelegateTo = $acc.'msDS-AllowedToDelegateTo'
+    $allowedToDelegateTo = @(Get-SafePropertyValue -InputObject $acc -PropertyName 'msDS-AllowedToDelegateTo' | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) })
     $hasProtocolTransition = (($uac -band $UAC_TRUSTED_TO_AUTH_FOR_DELEGATION) -ne 0)
 
-    if ($null -ne $allowedToDelegateTo -and $allowedToDelegateTo.Count -gt 0) {
+    if ($allowedToDelegateTo.Count -gt 0) {
         if ($hasProtocolTransition) {
             $targets = ($allowedToDelegateTo -join ', ')
             $finding = New-DelegationFinding `
@@ -307,8 +329,8 @@ foreach ($acc in $accounts) {
 
     # 4. Resource-Based Constrained Delegation (RBCD) Inspection
     if ($IncludeRBCD) {
-        $rbcdBytes = $acc.'msDS-AllowedToActOnBehalfOfOtherIdentity'
-        if ($null -ne $rbcdBytes -and $rbcdBytes.Count -gt 0) {
+        $rbcdBytes = Get-SafePropertyValue -InputObject $acc -PropertyName 'msDS-AllowedToActOnBehalfOfOtherIdentity'
+        if ($null -ne $rbcdBytes -and @($rbcdBytes).Count -gt 0) {
             try {
                 $secDesc = [System.Security.AccessControl.CommonSecurityDescriptor]::new($false, $false, $rbcdBytes, 0)
                 $dacl = $secDesc.DiscretionaryAcl

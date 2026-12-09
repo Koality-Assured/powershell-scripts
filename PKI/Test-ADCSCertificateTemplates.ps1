@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Audits Active Directory Certificate Services (ADCS) certificate templates for "Certified Pre-Owned" vulnerabilities (ESC1 - ESC4).
+    Audits Active Directory Certificate Services (ADCS) certificate templates for "Certified Pre-Owned" vulnerabilities (ESC1 - ESC4, ESC9).
 
 .DESCRIPTION
     Test-ADCSCertificateTemplates inspects published and available Active Directory Certificate Templates
@@ -17,6 +17,9 @@
     - ESC4:
       Template Access Control List (DACL) grants unprivileged principals write, take-ownership, or write-DACL permissions
       (GenericAll, WriteDacl, WriteOwner, WriteProperty) allowing malicious modification into ESC1.
+    - ESC9:
+      Authentication template sets CT_FLAG_NO_SECURITY_EXTENSION (0x00080000) in msPKI-Enrollment-Flag,
+      omitting the szOID_NTDS_CA_SECURITY_EXT SID extension and bypassing strong certificate binding (KB5014754).
 
 .PARAMETER Domain
     The Fully Qualified Domain Name (FQDN) of the target Active Directory domain. Defaults to the current domain.
@@ -42,7 +45,7 @@
 .EXAMPLE
     PS C:\> .\PKI\Test-ADCSCertificateTemplates.ps1 -Domain "contoso.local"
 
-    Scans published certificate templates in contoso.local for ESC1-ESC4 vulnerabilities.
+    Scans published certificate templates in contoso.local for ESC1-ESC4 and ESC9 vulnerabilities.
 
 .EXAMPLE
     PS C:\> .\PKI\Test-ADCSCertificateTemplates.ps1 -PublishedOnly:$false -ExportJson ".\adcs-template-audit.json"
@@ -89,6 +92,7 @@ $ErrorActionPreference = 'Stop'
 # AD CS Name and Enrollment Flags
 $CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT = 0x00010000 # 65536
 $CT_FLAG_PEND_ALL_REQUESTS         = 0x00000002 # Manager approval required
+$CT_FLAG_NO_SECURITY_EXTENSION     = 0x00080000 # 524288 (Omits szOID_NTDS_CA_SECURITY_EXT SID extension; ESC9)
 
 # Well-Known EKUs
 $EKU_CLIENT_AUTH                   = '1.3.6.1.5.5.7.3.2'
@@ -105,7 +109,8 @@ $EXTENDED_RIGHT_AUTOENROLL         = 'a05b8cc2-17bc-402b-a706-e1904e5230f7'
 $LOW_PRIV_SIDS = @(
     'S-1-1-0',         # Everyone
     'S-1-5-11',        # Authenticated Users
-    'S-1-5-32-545'     # Builtin Users
+    'S-1-5-32-545',    # Builtin Users
+    'S-1-5-32-548'     # Builtin Account Operators
 )
 
 Write-Verbose "Initializing ActiveDirectory module connectivity..."
@@ -146,6 +151,89 @@ if ([string]::IsNullOrWhiteSpace($configDn)) {
 
 $findings = [System.Collections.Generic.List[PSCustomObject]]::new()
 
+function Get-SafePropertyValue {
+    param(
+        [Parameter()]
+        $InputObject,
+
+        [Parameter(Mandatory = $true)]
+        [string]$PropertyName
+    )
+
+    if ($null -eq $InputObject) {
+        return $null
+    }
+
+    $prop = $InputObject.PSObject.Properties[$PropertyName]
+    if ($null -ne $prop) {
+        return $prop.Value
+    }
+
+    return $null
+}
+
+function Resolve-AceIdentity {
+    param(
+        [Parameter(Mandatory = $true)]
+        $Ace
+    )
+
+    $sid = $null
+    $identity = $null
+
+    $idRef = Get-SafePropertyValue -InputObject $Ace -PropertyName 'IdentityReference'
+    if ($null -ne $idRef) {
+        if ($idRef -is [System.Security.Principal.SecurityIdentifier]) {
+            $sid = $idRef.Value
+            $identity = try {
+                $idRef.Translate([System.Security.Principal.NTAccount]).Value
+            }
+            catch {
+                $sid
+            }
+        }
+        elseif ($idRef -is [System.Security.Principal.NTAccount]) {
+            $identity = $idRef.Value
+            $sid = try {
+                $idRef.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            }
+            catch {
+                $null
+            }
+        }
+        else {
+            $idVal = Get-SafePropertyValue -InputObject $idRef -PropertyName 'Value'
+            $identity = if ($null -ne $idVal) { [string]$idVal } else { [string]$idRef }
+            if ($identity -match '^S-1-\d+(?:-\d+)+$') {
+                $sid = $identity
+            }
+        }
+    }
+
+    if ([string]::IsNullOrEmpty($sid)) {
+        $secIdObj = Get-SafePropertyValue -InputObject $Ace -PropertyName 'SecurityIdentifier'
+        if ($null -ne $secIdObj) {
+            $secVal = Get-SafePropertyValue -InputObject $secIdObj -PropertyName 'Value'
+            $sid = if ($null -ne $secVal) { [string]$secVal } else { [string]$secIdObj }
+            if ([string]::IsNullOrEmpty($identity)) {
+                $identity = $sid
+            }
+        }
+    }
+
+    if ([string]::IsNullOrEmpty($identity)) {
+        $identity = [string]$sid
+    }
+    if ($null -eq $sid) {
+        $sid = ''
+    }
+
+    return [PSCustomObject]@{
+        Sid      = [string]$sid
+        Identity = [string]$identity
+    }
+}
+
 function New-TemplateFinding {
     param(
         [string]$ControlId,
@@ -183,12 +271,13 @@ $enrollmentServicesDn = "CN=Enrollment Services,CN=Public Key Services,CN=Servic
 
 Write-Verbose "Querying Enrollment Services from '$enrollmentServicesDn'..."
 try {
-    $cas = Get-ADObject -SearchBase $enrollmentServicesDn -LDAPFilter "(objectClass=pKIEnrollmentService)" -Properties certificateTemplates, dNSHostName @adSessionParams
-    if ($null -ne $cas) {
-        foreach ($ca in $cas) {
-            if ($null -ne $ca.certificateTemplates) {
-                foreach ($tName in $ca.certificateTemplates) {
-                    $publishedTemplateNames.Add($tName) | Out-Null
+    $cas = @(Get-ADObject -SearchBase $enrollmentServicesDn -LDAPFilter "(objectClass=pKIEnrollmentService)" -Properties certificateTemplates, dNSHostName @adSessionParams | Where-Object { $null -ne $_ })
+    foreach ($ca in $cas) {
+        $caTemplates = Get-SafePropertyValue -InputObject $ca -PropertyName 'certificateTemplates'
+        if ($null -ne $caTemplates) {
+            foreach ($tName in $caTemplates) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$tName)) {
+                    $publishedTemplateNames.Add([string]$tName) | Out-Null
                 }
             }
         }
@@ -211,36 +300,48 @@ $templateProperties = @(
     'msPKI-Enrollment-Flag',
     'msPKI-RA-Signature',
     'pKIExtendedKeyUsage',
+    'msPKI-Certificate-Application-Policy',
     'nTSecurityDescriptor'
 )
 
-$templates = try {
-    Get-ADObject -SearchBase $templatesDn -LDAPFilter "(objectClass=pKICertificateTemplate)" -Properties $templateProperties @adSessionParams
-}
-catch {
-    Write-Error "Failed querying certificate templates from '$templatesDn': $_"
-    throw
-}
+$templates = @(
+    try {
+        Get-ADObject -SearchBase $templatesDn -LDAPFilter "(objectClass=pKICertificateTemplate)" -Properties $templateProperties @adSessionParams |
+            Where-Object { $null -ne $_ }
+    }
+    catch {
+        Write-Error "Failed querying certificate templates from '$templatesDn': $_"
+        throw
+    }
+)
 
 Write-Verbose "Evaluating $($templates.Count) certificate templates..."
 
 foreach ($tmpl in $templates) {
-    $tmplName = [string]$tmpl.name
-    $tmplDisplayName = [string]$tmpl.displayName
-    $tmplDn = [string]$tmpl.distinguishedName
+    $tmplName = [string](Get-SafePropertyValue -InputObject $tmpl -PropertyName 'name')
+    $tmplDisplayName = [string](Get-SafePropertyValue -InputObject $tmpl -PropertyName 'displayName')
+    $tmplDn = [string](Get-SafePropertyValue -InputObject $tmpl -PropertyName 'distinguishedName')
 
     $isPublished = $publishedTemplateNames.Contains($tmplName)
     if ($PublishedOnly -and -not $isPublished) {
         continue
     }
 
-    $nameFlags = if ($null -ne $tmpl.'msPKI-Certificate-Name-Flag') { [int]$tmpl.'msPKI-Certificate-Name-Flag' } else { 0 }
-    $enrollFlags = if ($null -ne $tmpl.'msPKI-Enrollment-Flag') { [int]$tmpl.'msPKI-Enrollment-Flag' } else { 0 }
-    $raSignatures = if ($null -ne $tmpl.'msPKI-RA-Signature') { [int]$tmpl.'msPKI-RA-Signature' } else { 0 }
-    $ekus = @($tmpl.pKIExtendedKeyUsage)
+    $rawNameFlags = Get-SafePropertyValue -InputObject $tmpl -PropertyName 'msPKI-Certificate-Name-Flag'
+    $rawEnrollFlags = Get-SafePropertyValue -InputObject $tmpl -PropertyName 'msPKI-Enrollment-Flag'
+    $rawRaSignatures = Get-SafePropertyValue -InputObject $tmpl -PropertyName 'msPKI-RA-Signature'
+
+    $nameFlags = if ($null -ne $rawNameFlags) { [int]$rawNameFlags } else { 0 }
+    $enrollFlags = if ($null -ne $rawEnrollFlags) { [int]$rawEnrollFlags } else { 0 }
+    $raSignatures = if ($null -ne $rawRaSignatures) { [int]$rawRaSignatures } else { 0 }
+
+    $rawPkiEkus = @(Get-SafePropertyValue -InputObject $tmpl -PropertyName 'pKIExtendedKeyUsage' | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) })
+    $rawAppPolicies = @(Get-SafePropertyValue -InputObject $tmpl -PropertyName 'msPKI-Certificate-Application-Policy' | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) })
+    $ekus = @($rawPkiEkus + $rawAppPolicies | ForEach-Object { [string]$_ } | Select-Object -Unique)
 
     $enrolleeSuppliesSan = (($nameFlags -band $CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT) -ne 0)
     $requiresManagerApproval = (($enrollFlags -band $CT_FLAG_PEND_ALL_REQUESTS) -ne 0)
+    $noSecurityExtension = (($enrollFlags -band $CT_FLAG_NO_SECURITY_EXTENSION) -ne 0)
     $requiresAuthorizedSignature = ($raSignatures -gt 0)
 
     # Check for Client Authentication EKUs
@@ -259,8 +360,9 @@ foreach ($tmpl in $templates) {
                 continue
             }
 
-            $sid = $ace.SecurityIdentifier.Value
-            $identity = $ace.IdentityReference.Value
+            $aceIdentity = Resolve-AceIdentity -Ace $ace
+            $sid = $aceIdentity.Sid
+            $identity = $aceIdentity.Identity
             $rights = $ace.ActiveDirectoryRights.ToString()
             $objType = $ace.ObjectType.ToString()
 
@@ -358,6 +460,24 @@ foreach ($tmpl in $templates) {
             -MitreAttackId 'T1649' `
             -RemediationGuidance 'Audit template permissions and remove write/modify rights granted to unprivileged identities.' `
             -RemediationCommand "dsacls '$tmplDn' /R '$($lowPrivWriteOwners[0].Split(':')[0])'"
+
+        $findings.Add($finding)
+    }
+
+    # 5. ESC9: No Security Extension (CT_FLAG_NO_SECURITY_EXTENSION)
+    if ($noSecurityExtension -and ($hasClientAuth -or $hasAnyPurpose) -and -not $requiresManagerApproval -and -not $requiresAuthorizedSignature -and $canLowPrivEnroll) {
+        $finding = New-TemplateFinding `
+            -ControlId 'PKI-ESC-009' `
+            -Category 'ADCS.Templates.ESC9' `
+            -TemplateName $tmplName `
+            -TargetObject $tmplDn `
+            -Status 'NonCompliant' `
+            -Severity 'High' `
+            -ObservedValue "ESC9 Vulnerable: CT_FLAG_NO_SECURITY_EXTENSION (0x80000) enabled on authentication template, omitting SID security extension (szOID_NTDS_CA_SECURITY_EXT), no manager approval, low-priv enrollees: $enrolleeStr" `
+            -ExpectedValue 'Authentication templates must not set CT_FLAG_NO_SECURITY_EXTENSION so strong SID certificate binding (KB5014754) is enforced' `
+            -MitreAttackId 'T1649' `
+            -RemediationGuidance 'Remove CT_FLAG_NO_SECURITY_EXTENSION (0x80000) from msPKI-Enrollment-Flag or require manager approval.' `
+            -RemediationCommand "Set-ADObject -Identity '$tmplDn' -Replace @{'msPKI-Enrollment-Flag' = ($enrollFlags -band (-bnot $CT_FLAG_NO_SECURITY_EXTENSION))}"
 
         $findings.Add($finding)
     }

@@ -208,6 +208,10 @@ foreach ($partEntry in $targetPartitions.GetEnumerator()) {
     $sidCache = @{}
 
     foreach ($rule in $rules) {
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+            continue
+        }
+
         $objectTypeGuid = $rule.ObjectType.ToString()
         $sidString = $rule.IdentityReference.Value
 
