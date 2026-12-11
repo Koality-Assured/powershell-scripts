@@ -118,6 +118,89 @@ catch {
 
 $findings = [System.Collections.Generic.List[PSCustomObject]]::new()
 
+function Get-SafePropertyValue {
+    param(
+        [Parameter()]
+        $InputObject,
+
+        [Parameter(Mandatory = $true)]
+        [string]$PropertyName
+    )
+
+    if ($null -eq $InputObject) {
+        return $null
+    }
+
+    $prop = $InputObject.PSObject.Properties[$PropertyName]
+    if ($null -ne $prop) {
+        return $prop.Value
+    }
+
+    return $null
+}
+
+function Resolve-AceIdentity {
+    param(
+        [Parameter(Mandatory = $true)]
+        $Ace
+    )
+
+    $sid = $null
+    $identity = $null
+
+    $idRef = Get-SafePropertyValue -InputObject $Ace -PropertyName 'IdentityReference'
+    if ($null -ne $idRef) {
+        if ($idRef -is [System.Security.Principal.SecurityIdentifier]) {
+            $sid = $idRef.Value
+            $identity = try {
+                $idRef.Translate([System.Security.Principal.NTAccount]).Value
+            }
+            catch {
+                $sid
+            }
+        }
+        elseif ($idRef -is [System.Security.Principal.NTAccount]) {
+            $identity = $idRef.Value
+            $sid = try {
+                $idRef.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            }
+            catch {
+                $null
+            }
+        }
+        else {
+            $idVal = Get-SafePropertyValue -InputObject $idRef -PropertyName 'Value'
+            $identity = if ($null -ne $idVal) { [string]$idVal } else { [string]$idRef }
+            if ($identity -match '^S-1-\d+(?:-\d+)+$') {
+                $sid = $identity
+            }
+        }
+    }
+
+    if ([string]::IsNullOrEmpty($sid)) {
+        $secIdObj = Get-SafePropertyValue -InputObject $Ace -PropertyName 'SecurityIdentifier'
+        if ($null -ne $secIdObj) {
+            $secVal = Get-SafePropertyValue -InputObject $secIdObj -PropertyName 'Value'
+            $sid = if ($null -ne $secVal) { [string]$secVal } else { [string]$secIdObj }
+            if ([string]::IsNullOrEmpty($identity)) {
+                $identity = $sid
+            }
+        }
+    }
+
+    if ([string]::IsNullOrEmpty($identity)) {
+        $identity = [string]$sid
+    }
+    if ($null -eq $sid) {
+        $sid = ''
+    }
+
+    return [PSCustomObject]@{
+        Sid      = [string]$sid
+        Identity = [string]$identity
+    }
+}
+
 function New-AdminSDHolderFinding {
     param(
         [string]$ControlId,
@@ -168,17 +251,19 @@ if ($AuditAdminSDHolderAcl) {
         )
 
         foreach ($ace in $acl.Access) {
-            $sid = $ace.SecurityIdentifier.Value
-            $identity = $ace.IdentityReference.Value
-            $rights = $ace.ActiveDirectoryRights.ToString()
-
-            # Ignore standard read permissions and inherited entries
+            # Ignore non-Allow and standard read permissions
             if ($ace.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
                 continue
             }
+
+            $rights = $ace.ActiveDirectoryRights.ToString()
             if ($rights -eq 'ReadControl' -or $rights -eq 'GenericRead') {
                 continue
             }
+
+            $aceIdentity = Resolve-AceIdentity -Ace $ace
+            $sid = $aceIdentity.Sid
+            $identity = $aceIdentity.Identity
 
             $isStandard = ($standardTrusteeSids -contains $sid)
             if (-not $isStandard -and $sid -match '^S-1-5-21-.*-(512|519)$') {
@@ -235,11 +320,15 @@ foreach ($grpName in $protectedGroupNames) {
     try {
         $grp = Get-ADGroup -Filter "Name -eq '$grpName'" @adSessionParams
         if ($null -ne $grp) {
-            $protectedMembersDns.Add($grp.DistinguishedName) | Out-Null
-            $members = Get-ADGroupMember -Identity $grp.DistinguishedName -Recursive @adSessionParams
-            if ($null -ne $members) {
+            $grpDn = [string](Get-SafePropertyValue -InputObject $grp -PropertyName 'DistinguishedName')
+            if (-not [string]::IsNullOrWhiteSpace($grpDn)) {
+                $protectedMembersDns.Add($grpDn) | Out-Null
+                $members = @(Get-ADGroupMember -Identity $grpDn -Recursive @adSessionParams | Where-Object { $null -ne $_ })
                 foreach ($m in $members) {
-                    $protectedMembersDns.Add($m.distinguishedName) | Out-Null
+                    $mDn = [string](Get-SafePropertyValue -InputObject $m -PropertyName 'distinguishedName')
+                    if (-not [string]::IsNullOrWhiteSpace($mDn)) {
+                        $protectedMembersDns.Add($mDn) | Out-Null
+                    }
                 }
             }
         }
@@ -254,56 +343,54 @@ Write-Verbose "Identified $($protectedMembersDns.Count) legitimate protected pri
 # Enumerate all objects with adminCount=1
 Write-Verbose "Searching for accounts with adminCount = 1..."
 try {
-    $adminCountObjects = Get-ADObject -LDAPFilter "(adminCount=1)" -Properties sAMAccountName, distinguishedName, adminCount, objectClass @adSessionParams
-    if ($null -ne $adminCountObjects) {
-        foreach ($obj in $adminCountObjects) {
-            $dn = [string]$obj.distinguishedName
-            $sam = [string]$obj.sAMAccountName
+    $adminCountObjects = @(Get-ADObject -LDAPFilter "(adminCount=1)" -Properties sAMAccountName, distinguishedName, adminCount, objectClass @adSessionParams | Where-Object { $null -ne $_ })
+    foreach ($obj in $adminCountObjects) {
+        $dn = [string](Get-SafePropertyValue -InputObject $obj -PropertyName 'distinguishedName')
+        $sam = [string](Get-SafePropertyValue -InputObject $obj -PropertyName 'sAMAccountName')
 
-            # Skip the protected groups themselves
-            if ($protectedMembersDns.Contains($dn)) {
-                continue
-            }
+        # Skip the protected groups themselves
+        if ($protectedMembersDns.Contains($dn)) {
+            continue
+        }
 
-            # Check ACL inheritance state
-            $isInheritanceBroken = $false
-            try {
-                $objAcl = Get-Acl -Path "AD:\$($dn)"
-                $isInheritanceBroken = $objAcl.AreAccessRulesProtected
-            }
-            catch {
-                Write-Verbose "Could not read ACL for $($dn): $_"
-            }
+        # Check ACL inheritance state
+        $isInheritanceBroken = $false
+        try {
+            $objAcl = Get-Acl -Path "AD:\$($dn)"
+            $isInheritanceBroken = $objAcl.AreAccessRulesProtected
+        }
+        catch {
+            Write-Verbose "Could not read ACL for $($dn): $_"
+        }
 
-            $finding = New-AdminSDHolderFinding `
-                -ControlId 'AD-SDPROP-002' `
-                -Category 'AdminSDHolder.Drift.OrphanedAdminCount' `
-                -TargetObject $dn `
-                -sAMAccountName $sam `
-                -Status 'NonCompliant' `
-                -Severity 'Medium' `
-                -ObservedValue "Account has adminCount=1 but is no longer in any protected group. InheritanceBroken: $isInheritanceBroken" `
-                -ExpectedValue 'Non-administrative accounts must have adminCount=0 and inherit permissions from parent OU' `
-                -MitreAttackId 'T1078.002' `
-                -RemediationGuidance 'Reset adminCount to 0 and re-enable ACL inheritance so standard security delegations apply.' `
-                -RemediationCommand "Set-ADObject -Identity '$dn' -Replace @{adminCount=0}"
+        $finding = New-AdminSDHolderFinding `
+            -ControlId 'AD-SDPROP-002' `
+            -Category 'AdminSDHolder.Drift.OrphanedAdminCount' `
+            -TargetObject $dn `
+            -sAMAccountName $sam `
+            -Status 'NonCompliant' `
+            -Severity 'Medium' `
+            -ObservedValue "Account has adminCount=1 but is no longer in any protected group. InheritanceBroken: $isInheritanceBroken" `
+            -ExpectedValue 'Non-administrative accounts must have adminCount=0 and inherit permissions from parent OU' `
+            -MitreAttackId 'T1078.002' `
+            -RemediationGuidance 'Reset adminCount to 0 and re-enable ACL inheritance so standard security delegations apply.' `
+            -RemediationCommand "Set-ADObject -Identity '$dn' -Replace @{adminCount=0}"
 
-            $findings.Add($finding)
+        $findings.Add($finding)
 
-            if ($Remediate) {
-                if ($PSCmdlet.ShouldProcess($sam, "Clear adminCount (set to 0) and restore ACL inheritance on $($dn)")) {
-                    try {
-                        Set-ADObject -Identity $dn -Replace @{adminCount = 0} @adSessionParams
-                        if ($isInheritanceBroken) {
-                            $targetAcl = Get-Acl -Path "AD:\$($dn)"
-                            $targetAcl.SetAccessRuleProtection($false, $true)
-                            Set-Acl -Path "AD:\$($dn)" -AclObject $targetAcl
-                        }
-                        Write-Host "Successfully restored governance on $($sam)" -ForegroundColor Green
+        if ($Remediate) {
+            if ($PSCmdlet.ShouldProcess($sam, "Clear adminCount (set to 0) and restore ACL inheritance on $($dn)")) {
+                try {
+                    Set-ADObject -Identity $dn -Replace @{adminCount = 0} @adSessionParams
+                    if ($isInheritanceBroken) {
+                        $targetAcl = Get-Acl -Path "AD:\$($dn)"
+                        $targetAcl.SetAccessRuleProtection($false, $true)
+                        Set-Acl -Path "AD:\$($dn)" -AclObject $targetAcl
                     }
-                    catch {
-                        Write-Error "Failed to remediate $($sam): $_"
-                    }
+                    Write-Host "Successfully restored governance on $($sam)" -ForegroundColor Green
+                }
+                catch {
+                    Write-Error "Failed to remediate $($sam): $_"
                 }
             }
         }
