@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -28,6 +29,7 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 REPO_ROOT = Path(__file__).resolve().parent
+POWERSHELL_EXE = shutil.which("pwsh") or "powershell.exe"
 
 EXCLUDED_DIRS: Set[str] = {
     ".git",
@@ -229,7 +231,7 @@ def run_stage_4_syntax_validation(files: List[Path]) -> Tuple[bool, int]:
         elif suffix in (".ps1", ".psm1", ".psd1"):
             ps_count += 1
             cmd = [
-                "powershell.exe",
+                POWERSHELL_EXE,
                 "-NoProfile",
                 "-Command",
                 f"""
@@ -286,7 +288,7 @@ def run_stage_5_test_execution() -> Tuple[bool, int]:
     # 5B. PowerShell Pester suite
     print("[*] Running PowerShell Pester Test Suite (tests/PowershellScripts.Tests.ps1)...")
     ps_cmd = [
-        "powershell.exe",
+        POWERSHELL_EXE,
         "-NoProfile",
         "-Command",
         f"""

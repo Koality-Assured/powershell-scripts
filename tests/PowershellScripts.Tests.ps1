@@ -103,9 +103,6 @@ service:
 
     Context "AD and ADCS Auditor Regression Tests" {
         BeforeAll {
-            # Pre-load Microsoft.PowerShell.Security before mocking Import-Module so Get-Acl remains resolvable
-            Import-Module -Name Microsoft.PowerShell.Security -ErrorAction Stop
-
             # Ensure AD cmdlet stubs exist on hosts without RSAT so Pester Mock can bind
             $createdStubs = @()
             $stubDefs = @{
