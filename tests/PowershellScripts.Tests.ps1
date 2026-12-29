@@ -1,18 +1,17 @@
 Describe "Koality Assured PowerShell Scripts Validation Suite" {
-    Context "PowerShell Abstract Syntax Tree Validation" {
-        $scripts = Get-ChildItem -Path "$PSScriptRoot\.." -Recurse -Filter "*.ps1" |
-            Where-Object { $_.FullName -notmatch 'Tests\.ps1$' }
+    BeforeDiscovery {
+        $repoRoot = Split-Path -Parent $PSScriptRoot
+        $discoveredScripts = @(
+            Get-ChildItem -Path $repoRoot -Recurse -Filter "*.ps1" |
+                Where-Object { $_.FullName -notmatch 'Tests\.ps1$' } |
+                ForEach-Object {
+                    @{
+                        Name     = $_.Name
+                        FullName = $_.FullName
+                    }
+                }
+        )
 
-        foreach ($script in $scripts) {
-            It "Parses '$($script.Name)' cleanly without AST syntax errors" {
-                $parseErrors = $null
-                $null = [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$parseErrors)
-                @($parseErrors).Count | Should Be 0
-            }
-        }
-    }
-
-    Context "Script Architecture and Metadata Standards" {
         $expectedScripts = @(
             "ActiveDirectory\Manage-ADComputer.ps1",
             "ActiveDirectory\Test-DCSyncReplicationRights.ps1",
@@ -34,31 +33,46 @@ Describe "Koality Assured PowerShell Scripts Validation Suite" {
             "Security\Test-GraphQLIntrospection.ps1",
             "Utility\Convert-YamlToPSCustomObject.ps1",
             "Utility\Compare-WindowsHotfixes.ps1"
-        )
-
-        foreach ($relPath in $expectedScripts) {
-            $fullPath = Join-Path "$PSScriptRoot\.." $relPath
-            $leafName = Split-Path $relPath -Leaf
-
-            It "Verifies '$leafName' exists and contains [CmdletBinding()]" {
-                Test-Path $fullPath | Should Be $true
-                $content = Get-Content $fullPath -Raw
-                $content -match '\[CmdletBinding\(.*?\)\]' | Should Be $true
+        ) | ForEach-Object {
+            @{
+                RelPath  = $_
+                FullPath = Join-Path $repoRoot $_
+                LeafName = Split-Path $_ -Leaf
             }
+        }
+    }
 
-            It "Verifies '$leafName' contains complete comment-based help tags" {
-                $content = Get-Content $fullPath -Raw
-                ($content -match '\.SYNOPSIS') | Should Be $true
-                ($content -match '\.DESCRIPTION') | Should Be $true
-                ($content -match '\.EXAMPLE') | Should Be $true
-                ($content -match '\.NOTES') | Should Be $true
-            }
+    BeforeAll {
+        $repoRoot = Split-Path -Parent $PSScriptRoot
+    }
+
+    Context "PowerShell Abstract Syntax Tree Validation" {
+        It "Parses '<Name>' cleanly without AST syntax errors" -ForEach $discoveredScripts {
+            $parseErrors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($FullName, [ref]$null, [ref]$parseErrors)
+            @($parseErrors).Count | Should -Be 0
+        }
+    }
+
+    Context "Script Architecture and Metadata Standards" {
+        It "Verifies '<LeafName>' exists and contains [CmdletBinding()]" -ForEach $expectedScripts {
+            Test-Path $FullPath | Should -Be $true
+            $content = Get-Content $FullPath -Raw
+            $content -match '\[CmdletBinding\(.*?\)\]' | Should -Be $true
+        }
+
+        It "Verifies '<LeafName>' contains complete comment-based help tags" -ForEach $expectedScripts {
+            $content = Get-Content $FullPath -Raw
+            ($content -match '\.SYNOPSIS') | Should -Be $true
+            ($content -match '\.DESCRIPTION') | Should -Be $true
+            ($content -match '\.EXAMPLE') | Should -Be $true
+            ($content -match '\.NOTES') | Should -Be $true
         }
     }
 
     Context "Utility and Security Execution" {
         It "Converts structured YAML string to native PSCustomObject" {
-            $convScript = Join-Path "$PSScriptRoot\.." "Utility\Convert-YamlToPSCustomObject.ps1"
+            $convScript = Join-Path $repoRoot "Utility\Convert-YamlToPSCustomObject.ps1"
             $yaml = @"
 service:
   name: test-app
@@ -66,40 +80,48 @@ service:
   active: true
 "@
             $res = & $convScript -YamlContent $yaml
-            $null -ne $res | Should Be $true
-            $res.service.name | Should Be "test-app"
-            $res.service.port | Should Be 8080
-            $res.service.active | Should Be $true
+            $null -ne $res | Should -Be $true
+            $res.service.name | Should -Be "test-app"
+            $res.service.port | Should -Be 8080
+            $res.service.active | Should -Be $true
         }
 
         It "Runs Set-WindowsTlsHardening in -AuditOnly mode" {
-            $tlsScript = Join-Path "$PSScriptRoot\.." "Security\Set-WindowsTlsHardening.ps1"
+            $tlsScript = Join-Path $repoRoot "Security\Set-WindowsTlsHardening.ps1"
             $report = & $tlsScript -AuditOnly
-            $null -ne $report | Should Be $true
-            @($report).Count -ge 20 | Should Be $true
+            $null -ne $report | Should -Be $true
+            @($report).Count | Should -BeGreaterOrEqual 20
         }
 
         It "Queries local machine hotfixes via Compare-WindowsHotfixes" {
-            $hfScript = Join-Path "$PSScriptRoot\.." "Utility\Compare-WindowsHotfixes.ps1"
+            $hfScript = Join-Path $repoRoot "Utility\Compare-WindowsHotfixes.ps1"
             $summary = & $hfScript -ComputerName 'localhost'
-            $null -ne $summary | Should Be $true
-            @($summary).Count -ge 1 | Should Be $true
+            $null -ne $summary | Should -Be $true
+            @($summary).Count | Should -BeGreaterOrEqual 1
         }
     }
 
     Context "AD and ADCS Auditor Regression Tests" {
-        # Ensure AD cmdlet stubs exist on hosts without RSAT so Pester Mock can bind
-        $createdStubs = @()
-        $stubDefs = @{
-            'Get-ADRootDSE'     = { param($Server, $Credential) }
-            'Get-ADObject'      = { param($Identity, $SearchBase, $LDAPFilter, $Filter, $Properties, $Server, $Credential) }
-            'Get-ADGroup'       = { param($Identity, $Filter, $Properties, $Server, $Credential) }
-            'Get-ADGroupMember' = { param($Identity, [switch]$Recursive, $Server, $Credential) }
+        BeforeAll {
+            # Ensure AD cmdlet stubs exist on hosts without RSAT so Pester Mock can bind
+            $createdStubs = @()
+            $stubDefs = @{
+                'Get-ADRootDSE'     = { param($Server, $Credential) }
+                'Get-ADObject'      = { param($Identity, $SearchBase, $LDAPFilter, $Filter, $Properties, $Server, $Credential) }
+                'Get-ADGroup'       = { param($Identity, $Filter, $Properties, $Server, $Credential) }
+                'Get-ADGroupMember' = { param($Identity, [switch]$Recursive, $Server, $Credential) }
+            }
+            foreach ($cmdName in $stubDefs.Keys) {
+                if (-not (Get-Command -Name $cmdName -ErrorAction SilentlyContinue)) {
+                    Set-Item -Path "Function:\global:$cmdName" -Value $stubDefs[$cmdName]
+                    $createdStubs += $cmdName
+                }
+            }
         }
-        foreach ($cmdName in $stubDefs.Keys) {
-            if (-not (Get-Command -Name $cmdName -ErrorAction SilentlyContinue)) {
-                Set-Item -Path "Function:\global:$cmdName" -Value $stubDefs[$cmdName]
-                $createdStubs += $cmdName
+
+        AfterAll {
+            foreach ($stub in $createdStubs) {
+                Remove-Item -Path "Function:\global:$stub" -ErrorAction SilentlyContinue
             }
         }
 
@@ -154,9 +176,9 @@ service:
             Mock Get-Acl -ParameterFilter { $Path -like 'AD:\*' } { $secDesc }
 
             $findings = @(& $scriptPath -Domain 'example.com')
-            $findings.Count | Should Be 2
-            @($findings | Where-Object { $_.ControlId -eq 'PKI-ESC-001' }).Count | Should Be 1
-            @($findings | Where-Object { $_.ControlId -eq 'PKI-ESC-004' }).Count | Should Be 1
+            $findings.Count | Should -Be 2
+            @($findings | Where-Object { $_.ControlId -eq 'PKI-ESC-001' }).Count | Should -Be 1
+            @($findings | Where-Object { $_.ControlId -eq 'PKI-ESC-004' }).Count | Should -Be 1
         }
 
         It "Flags ESC9 when CT_FLAG_NO_SECURITY_EXTENSION (0x00080000) is set on an authentication template" {
@@ -202,9 +224,9 @@ service:
             Mock Get-Acl -ParameterFilter { $Path -like 'AD:\*' } { $secDesc }
 
             $findings = @(& $scriptPath -Domain 'example.com')
-            $findings.Count | Should Be 1
-            $findings[0].ControlId | Should Be 'PKI-ESC-009'
-            $findings[0].Category | Should Be 'ADCS.Templates.ESC9'
+            $findings.Count | Should -Be 1
+            $findings[0].ControlId | Should -Be 'PKI-ESC-009'
+            $findings[0].Category | Should -Be 'ADCS.Templates.ESC9'
         }
 
         It 'Evaluates msPKI-Certificate-Application-Policy and avoids the @($null) empty-EKU trap' {
@@ -271,9 +293,9 @@ service:
             Mock Get-Acl -ParameterFilter { $Path -like 'AD:\*' } { $secDesc }
 
             $findings = @(& $scriptPath -Domain 'example.com')
-            @($findings | Where-Object { $_.TemplateName -eq 'ServerAuthViaAppPolicy' }).Count | Should Be 0
-            @($findings | Where-Object { $_.TemplateName -eq 'AgentViaAppPolicy' -and $_.ControlId -eq 'PKI-ESC-003' }).Count | Should Be 1
-            @($findings | Where-Object { $_.TemplateName -eq 'TrulyEmptyEku' -and $_.ControlId -eq 'PKI-ESC-002' }).Count | Should Be 1
+            @($findings | Where-Object { $_.TemplateName -eq 'ServerAuthViaAppPolicy' }).Count | Should -Be 0
+            @($findings | Where-Object { $_.TemplateName -eq 'AgentViaAppPolicy' -and $_.ControlId -eq 'PKI-ESC-003' }).Count | Should -Be 1
+            @($findings | Where-Object { $_.TemplateName -eq 'TrulyEmptyEku' -and $_.ControlId -eq 'PKI-ESC-002' }).Count | Should -Be 1
         }
 
         It "Supports backwards-compatible mock .SecurityIdentifier ACEs and unresolvable NTAccount ACEs safely under StrictMode" {
@@ -326,9 +348,9 @@ service:
             Mock Get-Acl -ParameterFilter { $Path -like 'AD:\*' } { $mockAcl }
 
             $findings = @(& $scriptPath -Domain 'example.com')
-            $findings.Count | Should Be 1
-            $findings[0].ControlId | Should Be 'PKI-ESC-001'
-            $findings[0].ObservedValue -match 'S-1-5-21-1111111111-2222222222-3333333333-513' | Should Be $true
+            $findings.Count | Should -Be 1
+            $findings[0].ControlId | Should -Be 'PKI-ESC-001'
+            $findings[0].ObservedValue -match 'S-1-5-21-1111111111-2222222222-3333333333-513' | Should -Be $true
         }
 
         It "Detects anomalous AdminSDHolder ACEs on real ActiveDirectorySecurity objects without StrictMode failures" {
@@ -359,10 +381,10 @@ service:
             Mock Get-Acl -ParameterFilter { $Path -like 'AD:\CN=AdminSDHolder,*' } { $secDesc }
 
             $findings = @(& $scriptPath -Domain 'example.com')
-            $findings.Count | Should Be 1
-            $findings[0].ControlId | Should Be 'AD-SDPROP-001'
-            $findings[0].Severity | Should Be 'Critical'
-            $findings[0].ObservedValue -match 'S-1-5-21-1111111111-2222222222-3333333333-1005' | Should Be $true
+            $findings.Count | Should -Be 1
+            $findings[0].ControlId | Should -Be 'AD-SDPROP-001'
+            $findings[0].Severity | Should -Be 'Critical'
+            $findings[0].ObservedValue -match 'S-1-5-21-1111111111-2222222222-3333333333-1005' | Should -Be $true
         }
 
         It "Queries both users and computers during Test-ADKerberosDelegation domain-wide sweeps" {
@@ -395,11 +417,11 @@ service:
             }
 
             $findings = @(& $scriptPath -Domain 'example.com')
-            Assert-MockCalled Get-ADObject -Times 1 -ParameterFilter { $LDAPFilter -match '\(objectClass=user\)' }
-            Assert-MockCalled Get-ADObject -Times 1 -ParameterFilter { $LDAPFilter -match '\(objectClass=computer\)' }
-            $findings.Count | Should Be 2
-            @($findings | Where-Object { $_.ControlId -eq 'AD-DELEG-001' -and $_.sAMAccountName -eq 'APP01$' }).Count | Should Be 1
-            @($findings | Where-Object { $_.ControlId -eq 'AD-DELEG-003' -and $_.sAMAccountName -eq 'tier0-admin' }).Count | Should Be 1
+            Should -Invoke Get-ADObject -Times 1 -Exactly -ParameterFilter { $LDAPFilter -match '\(objectClass=user\)' }
+            Should -Invoke Get-ADObject -Times 1 -Exactly -ParameterFilter { $LDAPFilter -match '\(objectClass=computer\)' }
+            $findings.Count | Should -Be 2
+            @($findings | Where-Object { $_.ControlId -eq 'AD-DELEG-001' -and $_.sAMAccountName -eq 'APP01$' }).Count | Should -Be 1
+            @($findings | Where-Object { $_.ControlId -eq 'AD-DELEG-003' -and $_.sAMAccountName -eq 'tier0-admin' }).Count | Should -Be 1
         }
 
         It "Filters out explicit Deny ACEs in Test-DCSyncReplicationRights while reporting Allow replication ACEs" {
@@ -431,10 +453,10 @@ service:
             Mock Get-Acl -ParameterFilter { $Path -eq "AD:\$domainDn" } { $secDesc }
 
             $findings = @(& $scriptPath -Domain 'example.com' -Partition 'Domain')
-            $findings.Count | Should Be 1
-            $findings[0].SID | Should Be 'S-1-5-21-1111111111-2222222222-3333333333-2003'
-            $findings[0].AccessControlType | Should Be 'Allow'
-            $findings[0].RiskLevel | Should Be 'Critical'
+            $findings.Count | Should -Be 1
+            $findings[0].SID | Should -Be 'S-1-5-21-1111111111-2222222222-3333333333-2003'
+            $findings[0].AccessControlType | Should -Be 'Allow'
+            $findings[0].RiskLevel | Should -Be 'Critical'
         }
 
         It "Does not falsely flag ESC1 on CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT_ALT_NAME (0x00010000) alone while flagging 0x00000001" {
@@ -489,8 +511,8 @@ service:
             Mock Get-Acl -ParameterFilter { $Path -like 'AD:\*' } { $secDesc }
 
             $findings = @(& $scriptPath -Domain 'example.com')
-            @($findings | Where-Object { $_.TemplateName -eq 'SanIgnoredFlagTemplate' -and $_.ControlId -eq 'PKI-ESC-001' }).Count | Should Be 0
-            @($findings | Where-Object { $_.TemplateName -eq 'SubjectFlagTemplate' -and $_.ControlId -eq 'PKI-ESC-001' }).Count | Should Be 1
+            @($findings | Where-Object { $_.TemplateName -eq 'SanIgnoredFlagTemplate' -and $_.ControlId -eq 'PKI-ESC-001' }).Count | Should -Be 0
+            @($findings | Where-Object { $_.TemplateName -eq 'SubjectFlagTemplate' -and $_.ControlId -eq 'PKI-ESC-001' }).Count | Should -Be 1
         }
 
         It "Classifies DCSync replication GUIDs 1131f6aa (Get-Changes -> High) and 89e95b76 (Filtered-Set -> Medium) accurately" {
@@ -519,22 +541,18 @@ service:
             Mock Get-Acl -ParameterFilter { $Path -eq "AD:\$domainDn" } { $secDesc }
 
             $findings = @(& $scriptPath -Domain 'example.com' -Partition 'Domain')
-            $findings.Count | Should Be 2
+            $findings.Count | Should -Be 2
 
             $getChangesFinding = $findings | Where-Object { $_.ObjectTypeGUID -eq '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2' }
             $filteredSetFinding = $findings | Where-Object { $_.ObjectTypeGUID -eq '89e95b76-444d-4c62-991a-0facbeda640c' }
 
-            $null -ne $getChangesFinding | Should Be $true
-            $getChangesFinding.RightName | Should Be 'DS-Replication-Get-Changes'
-            $getChangesFinding.RiskLevel | Should Be 'High'
+            $null -ne $getChangesFinding | Should -Be $true
+            $getChangesFinding.RightName | Should -Be 'DS-Replication-Get-Changes'
+            $getChangesFinding.RiskLevel | Should -Be 'High'
 
-            $null -ne $filteredSetFinding | Should Be $true
-            $filteredSetFinding.RightName | Should Be 'DS-Replication-Get-Changes-In-Filtered-Set'
-            $filteredSetFinding.RiskLevel | Should Be 'Medium'
-        }
-
-        foreach ($stub in $createdStubs) {
-            Remove-Item -Path "Function:\global:$stub" -ErrorAction SilentlyContinue
+            $null -ne $filteredSetFinding | Should -Be $true
+            $filteredSetFinding.RightName | Should -Be 'DS-Replication-Get-Changes-In-Filtered-Set'
+            $filteredSetFinding.RiskLevel | Should -Be 'Medium'
         }
     }
 }
